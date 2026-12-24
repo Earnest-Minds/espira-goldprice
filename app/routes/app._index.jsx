@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { useFetcher } from "@remix-run/react";
+import { useFetcher, useNavigate } from "@remix-run/react";
 import {
   Page,
   Layout,
@@ -20,6 +20,7 @@ import {
 import { TitleBar } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
 import { getGoldRates } from "../gold-price.server";
+import { shopifyGraphql } from "../shopify-graphql.server";
 
 // Cities the gold price API (metalapi.justbuypc.in) has rates for
 const GOLD_CITIES = [
@@ -37,69 +38,6 @@ const GOLD_CITY_OPTIONS = GOLD_CITIES.map((c) => ({
   label: c.charAt(0).toUpperCase() + c.slice(1),
   value: c,
 }));
-
-// 0) RATE LIMITS
-// Shopify gives each app a budget of API "points" per store that refills a few
-// points every second. When the budget runs out, Shopify answers "Throttled".
-// shopifyGraphql() pauses when the budget runs low and retries throttled calls,
-// so a full-catalog price update finishes instead of stopping halfway.
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-// Points to keep free: enough for one chunk of parallel product updates.
-const MIN_POINTS_AVAILABLE = 200;
-const MAX_ATTEMPTS = 8;
-
-function getThrottleInfo(source) {
-  const cost = source?.extensions?.cost;
-  if (!cost?.throttleStatus) return null;
-  return { ...cost.throttleStatus, requested: cost.requestedQueryCost || 0 };
-}
-
-// Matches Shopify's "Throttled" GraphQL error and the library's HTTP 429
-// error ("Shopify is throttling requests").
-function isThrottledError(error) {
-  const graphQLErrors = error?.body?.errors?.graphQLErrors || [];
-  return (
-    graphQLErrors.some((e) => e?.extensions?.code === "THROTTLED") ||
-    /throttl/i.test(error?.message || "")
-  );
-}
-
-// How long to wait until `points` are available again.
-function msUntilAvailable(throttle, points) {
-  const target = Math.min(points, throttle.maximumAvailable || points);
-  const missing = target - throttle.currentlyAvailable;
-  if (missing <= 0 || !throttle.restoreRate) return 0;
-  return Math.ceil((missing / throttle.restoreRate) * 1000);
-}
-
-// Runs a GraphQL query/mutation and returns the parsed JSON body.
-async function shopifyGraphql(admin, query, options) {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const response = await admin.graphql(query, options);
-      const json = await response.json();
-
-      // Slow down before the budget runs out, not after.
-      const throttle = getThrottleInfo(json);
-      if (throttle) {
-        const reserve = Math.max(MIN_POINTS_AVAILABLE, throttle.requested);
-        await sleep(msUntilAvailable(throttle, reserve));
-      }
-      return json;
-    } catch (error) {
-      if (!isThrottledError(error) || attempt >= MAX_ATTEMPTS) throw error;
-
-      // Wait until this call can afford its cost; if Shopify didn't say,
-      // back off 1s, 2s, 4s, ... (max 30s).
-      const throttle = getThrottleInfo(error.body);
-      const waitMs = throttle
-        ? msUntilAvailable(throttle, throttle.requested || MIN_POINTS_AVAILABLE) + 500
-        : 1000 * 2 ** (attempt - 1);
-      await sleep(Math.min(Math.max(waitMs, 1000), 30000));
-    }
-  }
-}
 
 // The page sends price updates in many small batches (POST). By default Remix
 // re-runs this route's loaders after every POST, which would re-download the
@@ -532,6 +470,8 @@ const STATUS_BADGE = {
 export default function Index() {
   const fetcher = useFetcher(); // loads the product list
   const updateFetcher = useFetcher(); // sends price updates, one batch at a time
+  const logFetcher = useFetcher(); // saves each update in the update log (/app/logs)
+  const navigate = useNavigate();
 
   // Gold price & loading/error states
   const goldFetcher = useFetcher(); // live gold rates, fetched on the server
@@ -579,6 +519,10 @@ export default function Index() {
   // The update in progress: batches to send, settings, totals so far
   const runRef = useRef(null);
   const isUpdating = Boolean(progress?.running);
+  // Whether this update was saved in the update log: { tone, text }
+  const [logNote, setLogNote] = useState(null);
+  const lastLogReply = useRef(undefined);
+  const logBusy = logFetcher.state !== "idle";
 
   // Fetch live gold rates for a city (the server calls the gold price API)
   const fetchGoldPrice = (city = goldCity || DEFAULT_GOLD_CITY) => {
@@ -662,6 +606,9 @@ export default function Index() {
     statuses.forEach((s) => {
       run.counts[s.status] = (run.counts[s.status] || 0) + 1;
       if (s.status === "failed") run.failedTitles.push(s.title);
+      if (s.status !== "updated") {
+        run.problems.push({ title: s.title, status: s.status, error: s.error || "" });
+      }
     });
     run.done += batch.length;
 
@@ -688,8 +635,41 @@ export default function Index() {
       setBannerStatus("success");
       setBannerMessage(`Prices updated for ${updated} product(s)${skippedText}.`);
     }
+    if (run.logId) {
+      logFetcher.submit(
+        {
+          intent: "finish",
+          logId: run.logId,
+          result: JSON.stringify({ updated, skipped, failed, problems: run.problems }),
+        },
+        { method: "POST", action: "/app/logs" }
+      );
+    }
     fetchProducts();
   }, [updateFetcher.state, updateFetcher.data]);
+
+  // Replies from the update log: when the start of a run is saved, send the
+  // first batch; tell the user if the log could not be saved
+  useEffect(() => {
+    if (logFetcher.state !== "idle" || !logFetcher.data) return;
+    if (logFetcher.data === lastLogReply.current) return;
+    lastLogReply.current = logFetcher.data;
+
+    const reply = logFetcher.data;
+    if (reply.logError) {
+      setLogNote({ tone: "caution", text: `Not saved in the update log: ${reply.logError}` });
+    } else if (reply.logSaved) {
+      setLogNote({ tone: "success", text: "Saved in the update log." });
+    }
+
+    const run = runRef.current;
+    if (run?.waitingForLog) {
+      // Prices are updated even if the log could not be saved
+      run.waitingForLog = false;
+      run.logId = reply.logId || null;
+      submitNextBatch();
+    }
+  }, [logFetcher.state, logFetcher.data]);
 
   // Handlers for input changes
   const handlePriceChange = (value) => setPriceInput(value);
@@ -725,6 +705,10 @@ export default function Index() {
       total: products.length,
       counts: { updated: 0, skipped: 0, failed: 0 },
       failedTitles: [],
+      // Skipped and not-updated products, for the update log
+      problems: [],
+      logId: null,
+      waitingForLog: true,
       settings: {
         price: priceInput,
         makingCharges: makingChargesInput,
@@ -736,8 +720,28 @@ export default function Index() {
     setBannerMessage("");
     setDebugLogs([]);
     setProductStatus({});
+    setLogNote(null);
     setProgress({ total: products.length, done: 0, updated: 0, skipped: 0, failed: 0, running: true });
-    submitNextBatch();
+
+    // Save the values entered in the update log first; the first batch is sent
+    // when the log answers (see the effect above)
+    const liveRate =
+      goldRates && !goldError
+        ? { city: goldRates.city, gold: goldRates.gold, updatedAt: goldRates.updatedAt }
+        : null;
+    logFetcher.submit(
+      {
+        intent: "start",
+        entry: JSON.stringify({
+          goldRate: priceInput,
+          makingCharges: makingChargesInput,
+          stonePrices: diamondPrices,
+          liveRate,
+          totalProducts: products.length,
+        }),
+      },
+      { method: "POST", action: "/app/logs" }
+    );
   };
 
   return (
@@ -852,10 +856,14 @@ export default function Index() {
                 <Button
                   onClick={handleButtonClick}
                   loading={isUpdating}
-                  disabled={isUpdating || productsLoading}
+                  disabled={isUpdating || productsLoading || logBusy}
                   variant="primary"
                 >
                   Update Prices
+                </Button>
+                {/* Leaving the page stops an update, so this waits until it is done */}
+                <Button onClick={() => navigate("/app/logs")} disabled={isUpdating}>
+                  View update log
                 </Button>
               </InlineStack>
 
@@ -887,6 +895,11 @@ export default function Index() {
                   {progress.running && (
                     <Text as="p" tone="subdued">
                       Keep this page open until it finishes.
+                    </Text>
+                  )}
+                  {logNote && (
+                    <Text as="p" variant="bodySm" tone={logNote.tone}>
+                      {logNote.text}
                     </Text>
                   )}
                 </BlockStack>
