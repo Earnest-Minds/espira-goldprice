@@ -8,14 +8,21 @@ import {
   Button,
   BlockStack,
   InlineStack,
-  ResourceList,
-  ResourceItem,
+  InlineGrid,
+  Box,
+  Divider,
+  FormLayout,
   TextField,
   Banner,
   Badge,
   ProgressBar,
   Spinner,
   Select,
+  IndexTable,
+  DataTable,
+  EmptySearchResult,
+  SkeletonBodyText,
+  SkeletonDisplayText,
 } from "@shopify/polaris";
 import { TitleBar } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
@@ -168,6 +175,15 @@ const getNumericMetafieldValue = (metafields, key) => {
   return isNaN(parsedFloat) ? 0 : parsedFloat;
 };
 
+// Share of the 24K price per karat (also shown on the page)
+const KARAT_PURITY = {
+  "24k": 1,
+  "22k": 0.925,
+  "18k": 0.76,
+  "14k": 0.6,
+  "9k": 0.385,
+};
+
 // A product title or variant title that names a metal or karat (jewellery)
 const METAL_PATTERN = /\b(gold|platinum|silver|(9|14|18|22|24)\s?(k|kt|karat)\b)/i;
 
@@ -248,13 +264,7 @@ export const action = async ({ request }) => {
   const debugLogs = [];
 
   // Multipliers for gold karat
-  const priceMap = {
-    "24k": 1,
-    "22k": 0.925,
-    "18k": 0.76,
-    "14k": 0.6,
-    "9k": 0.385,
-  };
+  const priceMap = KARAT_PURITY;
 
   // Only allow these three colors
   const allowedColors = ["yellow gold", "rose gold", "white gold"];
@@ -498,7 +508,86 @@ const STATUS_BADGE = {
   failed: { tone: "critical", label: "Not updated" },
 };
 
-// 4) REACT COMPONENT: Show Banner on success/error instead of using alert()
+// 3c) DISPLAY HELPERS (used by the page)
+const PRODUCTS_PER_PAGE = 25;
+
+const formatRupees = (value) =>
+  Number(value).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+
+// "22K 92.5% · 18K 76% · 14K 60% · 9K 38.5%"
+const PURITY_TEXT = Object.entries(KARAT_PURITY)
+  .filter(([karat]) => karat !== "24k")
+  .map(([karat, share]) => `${karat.toUpperCase()} ${Number((share * 100).toFixed(1))}%`)
+  .join(" · ");
+
+// Table cells don't wrap by default; long names and reasons should
+const WRAP_TEXT = { whiteSpace: "normal", minWidth: "14rem", maxWidth: "28rem" };
+
+// "Small Diamonds 0.5 ct · Ruby 0.2 ct" from the product's diamond metafields
+function stoneSummary(product) {
+  const metafields = product.metafields.edges;
+  return [1, 2, 3]
+    .map((n) => {
+      const type = String(getMetafieldValue(metafields, `diamond_${n}`) || "").trim();
+      if (!type) return null;
+      const carats = getNumericMetafieldValue(metafields, `diamond_weight_${n}`);
+      return carats ? `${type} ${carats} ct` : type;
+    })
+    .filter(Boolean)
+    .join(" · ");
+}
+
+// "₹28,200" or "₹22,000 – ₹45,000"
+function priceRange(product) {
+  const prices = product.variants.edges
+    .map((edge) => parseFloat(edge.node.price))
+    .filter((price) => Number.isFinite(price));
+  if (prices.length === 0) return "—";
+  const min = Math.min(...prices);
+  const max = Math.max(...prices);
+  return min === max
+    ? `₹${formatRupees(min)}`
+    : `₹${formatRupees(min)} – ₹${formatRupees(max)}`;
+}
+
+function VariantDetails({ product }) {
+  const rows = product.variants.edges.map(({ node }) => {
+    const weight = getNumericMetafieldValue(node.metafields.edges, "weight");
+    const wastage = getNumericMetafieldValue(node.metafields.edges, "wastage_percentage");
+    return [
+      node.title || "No title",
+      node.price ? `₹${formatRupees(node.price)}` : "—",
+      node.compareAtPrice ? `₹${formatRupees(node.compareAtPrice)}` : "—",
+      weight ? `${weight} g` : "—",
+      wastage ? `${wastage}%` : "—",
+    ];
+  });
+  return (
+    <DataTable
+      columnContentTypes={["text", "numeric", "numeric", "numeric", "numeric"]}
+      headings={["Variant", "Price", "Compare-at price", "Gold weight", "Wastage"]}
+      rows={rows}
+      increasedTableDensity
+    />
+  );
+}
+
+function RateTile({ label, value }) {
+  return (
+    <Box background="bg-surface-secondary" padding="300" borderRadius="200">
+      <BlockStack gap="050">
+        <Text as="p" variant="bodySm" tone="subdued">
+          {label}
+        </Text>
+        <Text as="p" variant="headingMd">
+          ₹{formatRupees(value)}
+        </Text>
+      </BlockStack>
+    </Box>
+  );
+}
+
+// 4) REACT COMPONENT
 export default function Index() {
   const fetcher = useFetcher(); // loads the product list
   const updateFetcher = useFetcher(); // sends price updates, one batch at a time
@@ -517,36 +606,35 @@ export default function Index() {
   const [products, setProducts] = useState([]);
   const productsLoading = fetcher.state !== "idle";
 
-  // Input fields
+  // Input fields (kept as typed; turned into numbers when the update starts)
   const [priceInput, setPriceInput] = useState("10500");
   const [makingChargesInput, setMakingChargesInput] = useState("1500");
   const [diamondPrices, setDiamondPrices] = useState({
-    "Round Solitaire 5ct+": 30000,
-    "Round Solitaire 3ct+": 30000,
-    "Round Solitaire 2ct+": 30000,
-    "Round Solitaire 0.50ct+": 30000,
-    "Fancy Solitaire 5ct+": 30000,
-    "Fancy Solitaire 3ct+": 30000,
-    "Fancy Solitaire 2ct+": 30000,
-    "Fancy Solitaire 0.5ct+": 30000,
-    "Small Diamonds": 20000,
-    "Gemstones": 15000,
+    "Round Solitaire 5ct+": "30000",
+    "Round Solitaire 3ct+": "30000",
+    "Round Solitaire 2ct+": "30000",
+    "Round Solitaire 0.50ct+": "30000",
+    "Fancy Solitaire 5ct+": "30000",
+    "Fancy Solitaire 3ct+": "30000",
+    "Fancy Solitaire 2ct+": "30000",
+    "Fancy Solitaire 0.5ct+": "30000",
+    "Small Diamonds": "20000",
+    "Gemstones": "15000",
     // Names must match the choices of the product metafields custom.diamond_1/2/3 exactly
-    "Emerald": 15000,
-    "Ruby": 15000,
-    "Sapphire": 15000,
+    "Emerald": "15000",
+    "Ruby": "15000",
+    "Sapphire": "15000",
   });
 
   // Debug logs
   const [debugLogs, setDebugLogs] = useState([]);
 
-  // NEW: Banner message & status
-  const [bannerMessage, setBannerMessage] = useState("");
-  const [bannerStatus, setBannerStatus] = useState("info"); // "success", "critical", etc.
+  // Message at the top of the page: { tone, title, text }
+  const [banner, setBanner] = useState(null);
 
   // Price update progress: { total, done, updated, skipped, failed, running }
   const [progress, setProgress] = useState(null);
-  // Result per product id: { status, error }, shown as a badge in the product list
+  // Result per product id: { status, error }, shown in the product table
   const [productStatus, setProductStatus] = useState({});
   // The update in progress: batches to send, settings, totals so far
   const runRef = useRef(null);
@@ -555,6 +643,12 @@ export default function Index() {
   const [logNote, setLogNote] = useState(null);
   const lastLogReply = useRef(undefined);
   const logBusy = logFetcher.state !== "idle";
+
+  // Product table: search, result filter, page, products opened to show variants
+  const [search, setSearch] = useState("");
+  const [resultFilter, setResultFilter] = useState("all");
+  const [page, setPage] = useState(0);
+  const [openProducts, setOpenProducts] = useState({});
 
   // Fetch live gold rates for a city (the server calls the gold price API)
   const fetchGoldPrice = (city = goldCity || DEFAULT_GOLD_CITY) => {
@@ -566,13 +660,12 @@ export default function Index() {
     window.localStorage.setItem("goldCity", city);
   };
 
-  // Copy the live 24K rate into the "Gold Price 24k" box used for the update
+  // Copy the live 24K rate into the "Gold price 24K" box used for the update
   const applyLiveGoldPrice = () => {
     if (goldRates?.gold?.["24k"]) setPriceInput(String(goldRates.gold["24k"]));
   };
-
-  const formatRupees = (value) =>
-    Number(value).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+  const usingLiveRate =
+    Boolean(goldRates?.gold?.["24k"]) && parseFloat(priceInput) === Number(goldRates.gold["24k"]);
 
   // Fetch products
   const fetchProducts = () => {
@@ -658,14 +751,19 @@ export default function Index() {
     if (failed > 0) {
       const names = run.failedTitles.slice(0, 10).join(", ");
       const more = run.failedTitles.length > 10 ? ` and ${run.failedTitles.length - 10} more` : "";
-      setBannerStatus("critical");
-      setBannerMessage(
-        `${updated} product(s) updated, ${failed} NOT updated${skippedText}. Not updated: ${names}${more}. ` +
-          `Press Update Prices again to retry.`
-      );
+      setBanner({
+        tone: "critical",
+        title: `${failed} product(s) not updated`,
+        text:
+          `${updated} product(s) updated${skippedText}. Not updated: ${names}${more}. ` +
+          `Press Update prices again to retry.`,
+      });
     } else {
-      setBannerStatus("success");
-      setBannerMessage(`Prices updated for ${updated} product(s)${skippedText}.`);
+      setBanner({
+        tone: "success",
+        title: "Prices updated",
+        text: `${updated} product(s) updated${skippedText}.`,
+      });
     }
     if (run.logId) {
       logFetcher.submit(
@@ -707,25 +805,31 @@ export default function Index() {
   const handlePriceChange = (value) => setPriceInput(value);
   const handleMakingChargesChange = (value) => setMakingChargesInput(value);
   const handleDiamondPriceChange = (type, value) => {
-    setDiamondPrices((prevPrices) => ({
-      ...prevPrices,
-      [type]: parseFloat(value) || 0,
-    }));
+    setDiamondPrices((prevPrices) => ({ ...prevPrices, [type]: value }));
   };
 
   // Button to start update
   const handleButtonClick = () => {
     if (!priceInput || isNaN(priceInput) || parseFloat(priceInput) <= 0) {
-      setBannerMessage("Please enter a valid gold price");
-      setBannerStatus("critical");
+      setBanner({
+        tone: "critical",
+        title: "Check the gold price",
+        text: "Enter a 24K gold price above zero.",
+      });
       return;
     }
     if (products.length === 0) {
-      setBannerMessage("No products loaded yet. Wait for the product list to appear, then try again.");
-      setBannerStatus("critical");
+      setBanner({
+        tone: "warning",
+        title: "Products are still loading",
+        text: "Wait for the product list to appear, then try again.",
+      });
       return;
     }
 
+    const stonePrices = Object.fromEntries(
+      Object.entries(diamondPrices).map(([name, value]) => [name, parseFloat(value) || 0])
+    );
     const batches = [];
     for (let i = 0; i < products.length; i += UPDATE_BATCH_SIZE) {
       batches.push(products.slice(i, i + UPDATE_BATCH_SIZE));
@@ -744,15 +848,16 @@ export default function Index() {
       settings: {
         price: priceInput,
         makingCharges: makingChargesInput,
-        diamondPrices: JSON.stringify(diamondPrices),
+        diamondPrices: JSON.stringify(stonePrices),
       },
       // Ignore any reply left over from an earlier run
       lastHandled: updateFetcher.data,
     };
-    setBannerMessage("");
+    setBanner(null);
     setDebugLogs([]);
     setProductStatus({});
     setLogNote(null);
+    setResultFilter("all");
     setProgress({ total: products.length, done: 0, updated: 0, skipped: 0, failed: 0, running: true });
 
     // Save the values entered in the update log first; the first batch is sent
@@ -767,7 +872,7 @@ export default function Index() {
         entry: JSON.stringify({
           goldRate: priceInput,
           makingCharges: makingChargesInput,
-          stonePrices: diamondPrices,
+          stonePrices,
           liveRate,
           totalProducts: products.length,
         }),
@@ -776,248 +881,471 @@ export default function Index() {
     );
   };
 
+  // Product table: what is shown on this page of the table
+  const resultOf = (product) => productStatus[product.id]?.status || "unchecked";
+  const resultCounts = products.reduce((counts, product) => {
+    const result = resultOf(product);
+    counts[result] = (counts[result] || 0) + 1;
+    return counts;
+  }, {});
+  const resultFilterOptions = [
+    { label: `All products (${products.length})`, value: "all" },
+    ...(Object.keys(productStatus).length > 0
+      ? [
+          { label: `Price updated (${resultCounts.updated || 0})`, value: "updated" },
+          { label: `Skipped (${resultCounts.skipped || 0})`, value: "skipped" },
+          { label: `Not updated (${resultCounts.failed || 0})`, value: "failed" },
+          { label: `Not checked yet (${resultCounts.unchecked || 0})`, value: "unchecked" },
+        ]
+      : []),
+  ];
+  const activeFilter = resultFilterOptions.some((o) => o.value === resultFilter)
+    ? resultFilter
+    : "all";
+  const searchText = search.trim().toLowerCase();
+  const visibleProducts = products.filter(
+    (product) =>
+      (!searchText || product.title.toLowerCase().includes(searchText)) &&
+      (activeFilter === "all" || resultOf(product) === activeFilter)
+  );
+  const pageCount = Math.max(1, Math.ceil(visibleProducts.length / PRODUCTS_PER_PAGE));
+  const currentPage = Math.min(page, pageCount - 1);
+  const firstIndex = currentPage * PRODUCTS_PER_PAGE;
+  const pageProducts = visibleProducts.slice(firstIndex, firstIndex + PRODUCTS_PER_PAGE);
+
+  const handleSearchChange = (value) => {
+    setSearch(value);
+    setPage(0);
+  };
+  const handleResultFilterChange = (value) => {
+    setResultFilter(value);
+    setPage(0);
+  };
+  const toggleProduct = (id) => setOpenProducts((open) => ({ ...open, [id]: !open[id] }));
+
   return (
     <Page>
-      <TitleBar title="Update Prices" />
+      <TitleBar title="Update prices" />
+      <BlockStack gap="500">
+        {banner && (
+          <Banner tone={banner.tone} title={banner.title} onDismiss={() => setBanner(null)}>
+            <p>{banner.text}</p>
+          </Banner>
+        )}
 
-      <Layout>
-        {/* SECTION: Banner for success/error messages */}
-        <Layout.Section>
-          {bannerMessage && (
-            <Card sectioned>
-              <Banner
-                title={bannerStatus === "success" ? "Success" : "Error"}
-                tone={bannerStatus}
-              >
-                <p>{bannerMessage}</p>
-              </Banner>
+        <Layout>
+          {/* Prices to apply + update button */}
+          <Layout.Section>
+            <Card>
+              <BlockStack gap="500">
+                <BlockStack gap="100">
+                  <Text as="h2" variant="headingMd">
+                    Prices to apply
+                  </Text>
+                  <Text as="p" tone="subdued">
+                    These prices are used for every product when you press Update prices.
+                  </Text>
+                </BlockStack>
+
+                <FormLayout>
+                  <FormLayout.Group>
+                    <TextField
+                      label="Gold price 24K"
+                      type="number"
+                      prefix="₹"
+                      suffix="per gram"
+                      value={priceInput}
+                      onChange={handlePriceChange}
+                      autoComplete="off"
+                      disabled={isUpdating}
+                      helpText={
+                        usingLiveRate
+                          ? "Same as the live rate"
+                          : goldRates
+                            ? `Live rate: ₹${formatRupees(goldRates.gold["24k"])}`
+                            : undefined
+                      }
+                    />
+                    <TextField
+                      label="Making charges"
+                      type="number"
+                      prefix="₹"
+                      suffix="per gram"
+                      value={makingChargesInput}
+                      onChange={handleMakingChargesChange}
+                      autoComplete="off"
+                      disabled={isUpdating}
+                      helpText="Not added when a variant has a wastage %"
+                    />
+                  </FormLayout.Group>
+                </FormLayout>
+
+                <Divider />
+
+                <BlockStack gap="300">
+                  <BlockStack gap="100">
+                    <Text as="h3" variant="headingSm">
+                      Diamond and stone prices
+                    </Text>
+                    <Text as="p" variant="bodySm" tone="subdued">
+                      Price per carat. Each name matches a Diamond 1–3 choice on the products.
+                    </Text>
+                  </BlockStack>
+                  <InlineGrid columns={{ xs: 1, sm: 2, md: 3 }} gap="300">
+                    {Object.entries(diamondPrices).map(([type, value]) => (
+                      <TextField
+                        key={type}
+                        label={type}
+                        type="number"
+                        prefix="₹"
+                        suffix="per ct"
+                        value={String(value)}
+                        onChange={(val) => handleDiamondPriceChange(type, val)}
+                        autoComplete="off"
+                        disabled={isUpdating}
+                      />
+                    ))}
+                  </InlineGrid>
+                </BlockStack>
+
+                <Divider />
+
+                <InlineStack gap="300" blockAlign="center">
+                  <Button
+                    variant="primary"
+                    size="large"
+                    onClick={handleButtonClick}
+                    loading={isUpdating}
+                    disabled={isUpdating || productsLoading || logBusy}
+                  >
+                    Update prices
+                  </Button>
+                  {/* Leaving the page stops an update, so this waits until it is done */}
+                  <Button size="large" onClick={() => navigate("/app/logs")} disabled={isUpdating}>
+                    View update log
+                  </Button>
+                  {!isUpdating && (
+                    <Text as="span" tone="subdued">
+                      {productsLoading && products.length === 0
+                        ? "Loading products…"
+                        : `${products.length} products will be checked`}
+                    </Text>
+                  )}
+                </InlineStack>
+
+                {/* Price update progress */}
+                {progress && (
+                  <Box background="bg-surface-secondary" padding="400" borderRadius="200">
+                    <BlockStack gap="300">
+                      <InlineStack align="space-between" blockAlign="center" gap="200">
+                        <InlineStack gap="200" blockAlign="center">
+                          {progress.running && (
+                            <Spinner size="small" accessibilityLabel="Updating prices" />
+                          )}
+                          <Text as="p" fontWeight="semibold">
+                            {progress.running ? "Updating prices…" : "Update finished"}
+                          </Text>
+                        </InlineStack>
+                        <Text as="p" tone="subdued">
+                          {`${progress.done} of ${progress.total} products checked`}
+                        </Text>
+                      </InlineStack>
+                      <ProgressBar
+                        progress={progress.total ? Math.round((progress.done / progress.total) * 100) : 0}
+                        tone={progress.failed > 0 ? "critical" : progress.running ? "highlight" : "success"}
+                        size="small"
+                      />
+                      <InlineStack gap="200">
+                        <Badge tone="success">{`${progress.updated} updated`}</Badge>
+                        {progress.skipped > 0 && <Badge>{`${progress.skipped} skipped`}</Badge>}
+                        {progress.failed > 0 && (
+                          <Badge tone="critical">{`${progress.failed} not updated`}</Badge>
+                        )}
+                      </InlineStack>
+                      {progress.running && (
+                        <Text as="p" variant="bodySm" tone="subdued">
+                          Keep this page open until it finishes.
+                        </Text>
+                      )}
+                      {logNote && (
+                        <Text as="p" variant="bodySm" tone={logNote.tone}>
+                          {logNote.text}
+                        </Text>
+                      )}
+                    </BlockStack>
+                  </Box>
+                )}
+              </BlockStack>
             </Card>
-          )}
-        </Layout.Section>
+          </Layout.Section>
 
-        {/* SECTION: Gold price & update controls */}
-        <Layout.Section variant="oneHalf">
-          <Card padding="1600">
+          {/* Live gold rate + how prices are worked out */}
+          <Layout.Section variant="oneThird">
             <BlockStack gap="400">
-              <Text as="h2" variant="headingLg" alignment="center">
-                Current Gold Price (24K)
-              </Text>
-              <InlineStack align="center">
-                <Select
-                  label="City"
-                  labelInline
-                  options={GOLD_CITY_OPTIONS}
-                  value={goldCity || DEFAULT_GOLD_CITY}
-                  onChange={handleGoldCityChange}
-                  disabled={goldLoading}
-                />
-              </InlineStack>
-              {goldLoading && !goldRates && (
-                <InlineStack gap="200" align="center" blockAlign="center">
-                  <Spinner size="small" accessibilityLabel="Loading gold price" />
-                  <Text as="span">Loading gold price...</Text>
-                </InlineStack>
-              )}
-              {goldError && !goldLoading && (
-                <Text as="p" alignment="center" tone="critical">
-                  Error: {goldError}
-                </Text>
-              )}
-              {goldRates && !goldError && (
-                <BlockStack gap="200">
-                  <Text as="p" variant="heading2xl" alignment="center">
-                    ₹{formatRupees(goldRates.gold["24k"])}
-                  </Text>
-                  <Text as="p" variant="bodySm" alignment="center">
-                    per gram · 22K ₹{formatRupees(goldRates.gold["22k"])} · 18K ₹
-                    {formatRupees(goldRates.gold["18k"])}
-                  </Text>
-                  {goldRates.updatedAt && (
-                    <Text as="p" variant="bodySm" alignment="center" tone="subdued">
-                      Updated {goldRates.updatedAt}
+              <Card>
+                <BlockStack gap="400">
+                  <InlineStack align="space-between" blockAlign="center" gap="200">
+                    <Text as="h2" variant="headingMd">
+                      Live gold rate
                     </Text>
-                  )}
-                </BlockStack>
-              )}
-              <InlineStack gap="300" align="center">
-                <Button
-                  onClick={() => fetchGoldPrice()}
-                  loading={goldLoading}
-                  disabled={goldLoading}
-                >
-                  Refresh Price
-                </Button>
-                <Button
-                  onClick={applyLiveGoldPrice}
-                  disabled={!goldRates || Boolean(goldError) || isUpdating}
-                >
-                  Use this price
-                </Button>
-              </InlineStack>
-              <BlockStack gap="400" alignment="center">
-                <InlineStack gap="300" align="center">
-                  <TextField
-                    label="Gold Price 24k (₹)"
-                    value={priceInput}
-                    onChange={handlePriceChange}
-                    autoComplete="off"
-                    type="number"
-                  />
-                  <TextField
-                    label="Making Charges (₹)"
-                    value={makingChargesInput}
-                    onChange={handleMakingChargesChange}
-                    autoComplete="off"
-                    type="number"
-                  />
-                </InlineStack>
-              </BlockStack>
-              <BlockStack gap="400">
-                <Text variant="headingMd">Diamond Prices (₹)</Text>
-                {Object.entries(diamondPrices).map(([type, value]) => (
-                  <TextField
-                    key={type}
-                    label={type}
-                    value={value}
-                    onChange={(val) => handleDiamondPriceChange(type, val)}
-                    type="number"
-                  />
-                ))}
-              </BlockStack>
-              <InlineStack gap="300" align="center">
-                <Button
-                  onClick={handleButtonClick}
-                  loading={isUpdating}
-                  disabled={isUpdating || productsLoading || logBusy}
-                  variant="primary"
-                >
-                  Update Prices
-                </Button>
-                {/* Leaving the page stops an update, so this waits until it is done */}
-                <Button onClick={() => navigate("/app/logs")} disabled={isUpdating}>
-                  View update log
-                </Button>
-              </InlineStack>
-
-              {/* Price update progress */}
-              {progress && (
-                <BlockStack gap="200">
-                  <InlineStack gap="200" blockAlign="center">
-                    {progress.running && (
-                      <Spinner size="small" accessibilityLabel="Updating prices" />
-                    )}
-                    <Text as="p" variant="bodyMd" fontWeight="semibold">
-                      {progress.running
-                        ? `Updating prices… ${progress.done} of ${progress.total} products checked`
-                        : `Finished: ${progress.done} of ${progress.total} products checked`}
-                    </Text>
+                    <Select
+                      label="City"
+                      labelHidden
+                      options={GOLD_CITY_OPTIONS}
+                      value={goldCity || DEFAULT_GOLD_CITY}
+                      onChange={handleGoldCityChange}
+                      disabled={goldLoading}
+                    />
                   </InlineStack>
-                  <ProgressBar
-                    progress={progress.total ? Math.round((progress.done / progress.total) * 100) : 0}
-                    tone={progress.failed > 0 ? "critical" : progress.running ? "highlight" : "success"}
-                    size="small"
-                  />
+
+                  {goldLoading && !goldRates && (
+                    <BlockStack gap="300">
+                      <SkeletonDisplayText size="large" />
+                      <SkeletonBodyText lines={2} />
+                    </BlockStack>
+                  )}
+                  {goldError && !goldLoading && (
+                    <Banner tone="critical">
+                      <p>{goldError}</p>
+                    </Banner>
+                  )}
+                  {goldRates && !goldError && (
+                    <BlockStack gap="300">
+                      <BlockStack gap="050">
+                        <Text as="p" variant="bodySm" tone="subdued">
+                          24K, per gram
+                        </Text>
+                        <InlineStack gap="200" blockAlign="center">
+                          <Text as="p" variant="heading2xl">
+                            ₹{formatRupees(goldRates.gold["24k"])}
+                          </Text>
+                          {usingLiveRate && <Badge tone="success">In use</Badge>}
+                        </InlineStack>
+                      </BlockStack>
+                      <InlineGrid columns={2} gap="200">
+                        <RateTile label="22K" value={goldRates.gold["22k"]} />
+                        <RateTile label="18K" value={goldRates.gold["18k"]} />
+                      </InlineGrid>
+                      {goldRates.updatedAt && (
+                        <Text as="p" variant="bodySm" tone="subdued">
+                          Rate from {goldRates.updatedAt}
+                        </Text>
+                      )}
+                    </BlockStack>
+                  )}
+
                   <InlineStack gap="200">
-                    <Badge tone="success">{`${progress.updated} updated`}</Badge>
-                    {progress.skipped > 0 && <Badge>{`${progress.skipped} skipped`}</Badge>}
-                    {progress.failed > 0 && (
-                      <Badge tone="critical">{`${progress.failed} not updated`}</Badge>
-                    )}
+                    <Button onClick={() => fetchGoldPrice()} loading={goldLoading} disabled={goldLoading}>
+                      Refresh
+                    </Button>
+                    <Button
+                      onClick={applyLiveGoldPrice}
+                      disabled={!goldRates || Boolean(goldError) || isUpdating || usingLiveRate}
+                    >
+                      Use this rate
+                    </Button>
                   </InlineStack>
-                  {progress.running && (
-                    <Text as="p" tone="subdued">
-                      Keep this page open until it finishes.
-                    </Text>
-                  )}
-                  {logNote && (
-                    <Text as="p" variant="bodySm" tone={logNote.tone}>
-                      {logNote.text}
-                    </Text>
-                  )}
                 </BlockStack>
-              )}
-            </BlockStack>
-          </Card>
-        </Layout.Section>
+              </Card>
 
-        {/* SECTION: Product List */}
-        <Layout.Section>
-          <Card>
-            <BlockStack gap="4">
-              <Text variant="headingLg">Available Products</Text>
-              {productsLoading ? (
-                <InlineStack gap="200" align="center" blockAlign="center">
-                  <Spinner size="small" accessibilityLabel="Loading products" />
-                  <Text as="span">Loading products...</Text>
-                </InlineStack>
+              <Card>
+                <BlockStack gap="300">
+                  <Text as="h2" variant="headingMd">
+                    How prices are worked out
+                  </Text>
+                  <BlockStack gap="100">
+                    <Text as="h3" variant="headingSm">
+                      Gold jewellery
+                    </Text>
+                    <Text as="p" variant="bodySm" tone="subdued">
+                      24K price × karat purity × gold weight, plus making charges × gold weight (or
+                      the wastage % instead), plus each stone&apos;s price per carat × carats.
+                    </Text>
+                  </BlockStack>
+                  <BlockStack gap="100">
+                    <Text as="h3" variant="headingSm">
+                      Loose diamonds
+                    </Text>
+                    <Text as="p" variant="bodySm" tone="subdued">
+                      Price per carat × carats. No gold or making charges.
+                    </Text>
+                  </BlockStack>
+                  <Text as="p" variant="bodySm" tone="subdued">
+                    Karat purity: {PURITY_TEXT}. Only yellow, rose and white gold variants are
+                    priced.
+                  </Text>
+                </BlockStack>
+              </Card>
+            </BlockStack>
+          </Layout.Section>
+
+          {/* Product table */}
+          <Layout.Section>
+            <Card padding="0">
+              <Box padding="400">
+                <BlockStack gap="300">
+                  <InlineStack align="space-between" blockAlign="center">
+                    <Text as="h2" variant="headingMd">
+                      Products
+                    </Text>
+                    <Button
+                      variant="plain"
+                      onClick={fetchProducts}
+                      disabled={productsLoading || isUpdating}
+                    >
+                      Reload list
+                    </Button>
+                  </InlineStack>
+                  <InlineGrid columns={{ xs: 1, md: ["twoThirds", "oneThird"] }} gap="300">
+                    <TextField
+                      label="Search products"
+                      labelHidden
+                      placeholder="Search by product name"
+                      value={search}
+                      onChange={handleSearchChange}
+                      clearButton
+                      onClearButtonClick={() => handleSearchChange("")}
+                      autoComplete="off"
+                    />
+                    <Select
+                      label="Show"
+                      labelInline
+                      options={resultFilterOptions}
+                      value={activeFilter}
+                      onChange={handleResultFilterChange}
+                    />
+                  </InlineGrid>
+                </BlockStack>
+              </Box>
+
+              {productsLoading && products.length === 0 ? (
+                <Box padding="600">
+                  <InlineStack gap="200" align="center" blockAlign="center">
+                    <Spinner size="small" accessibilityLabel="Loading products" />
+                    <Text as="span" tone="subdued">
+                      Loading products…
+                    </Text>
+                  </InlineStack>
+                </Box>
               ) : (
-                <ResourceList
-                  items={products}
-                  renderItem={(product) => {
+                <IndexTable
+                  resourceName={{ singular: "product", plural: "products" }}
+                  itemCount={pageProducts.length}
+                  selectable={false}
+                  loading={productsLoading}
+                  headings={[
+                    { title: "Product" },
+                    { title: "Variants", alignment: "end" },
+                    { title: "Price", alignment: "end" },
+                    { title: "Result" },
+                    { title: "Details", hidden: true },
+                  ]}
+                  emptyState={
+                    <EmptySearchResult
+                      title="No products found"
+                      description={searchText ? "Try a different name." : "No products match this filter."}
+                      withIllustration
+                    />
+                  }
+                  pagination={{
+                    hasPrevious: currentPage > 0,
+                    onPrevious: () => setPage(currentPage - 1),
+                    hasNext: currentPage < pageCount - 1,
+                    onNext: () => setPage(currentPage + 1),
+                    label: visibleProducts.length
+                      ? `${firstIndex + 1}–${firstIndex + pageProducts.length} of ${visibleProducts.length}`
+                      : "",
+                  }}
+                >
+                  {pageProducts.flatMap((product, index) => {
                     const result = productStatus[product.id];
                     const badge = result && STATUS_BADGE[result.status];
-                    return (
-                      <ResourceItem
+                    const stones = stoneSummary(product);
+                    const open = Boolean(openProducts[product.id]);
+                    const rows = [
+                      <IndexTable.Row
                         id={product.id}
-                        accessibilityLabel={`View details for ${product.title}`}
+                        key={product.id}
+                        position={index}
+                        onClick={() => toggleProduct(product.id)}
                       >
-                        <BlockStack gap="200">
-                          <InlineStack gap="200" blockAlign="center">
-                            <Text as="h3" variant="headingSm" fontWeight="bold">
-                              {product.title}
-                            </Text>
-                            {badge && <Badge tone={badge.tone}>{badge.label}</Badge>}
-                          </InlineStack>
-                          {result?.error && result.status !== "updated" && (
-                            <Text
-                              as="p"
-                              variant="bodySm"
-                              tone={result.status === "failed" ? "critical" : "subdued"}
-                            >
-                              {result.error}
+                        <IndexTable.Cell>
+                          <div style={WRAP_TEXT}>
+                            <BlockStack gap="050">
+                              <Text as="span" fontWeight="semibold">
+                                {product.title}
+                              </Text>
+                              {stones && (
+                                <Text as="span" variant="bodySm" tone="subdued">
+                                  {stones}
+                                </Text>
+                              )}
+                            </BlockStack>
+                          </div>
+                        </IndexTable.Cell>
+                        <IndexTable.Cell>
+                          <Text as="span" alignment="end" numeric>
+                            {product.variants.edges.length}
+                          </Text>
+                        </IndexTable.Cell>
+                        <IndexTable.Cell>
+                          <Text as="span" alignment="end" numeric>
+                            {priceRange(product)}
+                          </Text>
+                        </IndexTable.Cell>
+                        <IndexTable.Cell>
+                          {badge ? (
+                            <div style={WRAP_TEXT}>
+                              <BlockStack gap="100" inlineAlign="start">
+                                <Badge tone={badge.tone}>{badge.label}</Badge>
+                                {result.error && result.status !== "updated" && (
+                                  <Text
+                                    as="span"
+                                    variant="bodySm"
+                                    tone={result.status === "failed" ? "critical" : "subdued"}
+                                  >
+                                    {result.error}
+                                  </Text>
+                                )}
+                              </BlockStack>
+                            </div>
+                          ) : (
+                            <Text as="span" tone="subdued">
+                              —
                             </Text>
                           )}
-                          {product.metafields.edges
-                            .filter((mEdge) => mEdge.node.namespace === "custom")
-                            .map((mEdge, index) => (
-                              <Text key={index} variant="bodySm" color="subdued">
-                                {mEdge.node.key}: {mEdge.node.value}
-                              </Text>
-                            ))}
-                          {product.variants.edges.map((edge, idx) => (
-                            <BlockStack key={idx} gap="1">
-                              <Text variant="bodyMd" fontWeight="bold">
-                                Variant: {edge.node.title || "No Title"}
-                              </Text>
-                              <Text variant="bodySm">
-                                Price: ₹{edge.node.price || "N/A"}
-                              </Text>
-                              <Text variant="bodySm">
-                                Compare At Price: ₹{edge.node.compareAtPrice || "N/A"}
-                              </Text>
-                              <Text variant="bodySm">
-                                Weight:{" "}
-                                {getMetafieldValue(edge.node.metafields.edges, "weight")
-                                  ? `${getMetafieldValue(edge.node.metafields.edges, "weight")} g`
-                                  : "N/A"}
-                              </Text>
-                              <Text variant="bodySm">
-                                Wastage%:{" "}
-                                {getMetafieldValue(edge.node.metafields.edges, "wastage_percentage") ||
-                                  "N/A"}
-                              </Text>
-                            </BlockStack>
-                          ))}
-                        </BlockStack>
-                      </ResourceItem>
-                    );
-                  }}
-                />
+                        </IndexTable.Cell>
+                        <IndexTable.Cell>
+                          {/* The whole row is clickable; this only shows it */}
+                          <span style={{ color: "var(--p-color-text-link)" }}>
+                            {open ? "Hide variants ▴" : "Show variants ▾"}
+                          </span>
+                        </IndexTable.Cell>
+                      </IndexTable.Row>,
+                    ];
+                    if (open) {
+                      rows.push(
+                        <IndexTable.Row
+                          id={`${product.id}-variants`}
+                          key={`${product.id}-variants`}
+                          position={index}
+                        >
+                          <IndexTable.Cell colSpan={5}>
+                            <Box paddingBlock="200">
+                              <VariantDetails product={product} />
+                            </Box>
+                          </IndexTable.Cell>
+                        </IndexTable.Row>
+                      );
+                    }
+                    return rows;
+                  })}
+                </IndexTable>
               )}
-            </BlockStack>
-          </Card>
-        </Layout.Section>
-      </Layout>
+            </Card>
+          </Layout.Section>
+        </Layout>
+      </BlockStack>
     </Page>
   );
 }

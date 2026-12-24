@@ -137,7 +137,7 @@ function LogEntry({ log }) {
           <Text as="p" tone="caution">
             This update did not finish: the page was closed or the connection dropped before the
             end (or it is still running). Some of the {log.totalProducts} products may still have
-            the old price. Run Update Prices again to be sure.
+            the old price. Run Update prices again to be sure.
           </Text>
         )}
 
@@ -217,7 +217,7 @@ export default function PriceUpdateLog() {
         <Layout.Section>
           <BlockStack gap="400">
             <Text as="p" tone="subdued">
-              Each time you press Update Prices, the prices you entered and the result are saved
+              Each time you press Update prices, the prices you entered and the result are saved
               here, newest first.
             </Text>
 
@@ -233,7 +233,7 @@ export default function PriceUpdateLog() {
             {!error && logs.length === 0 && (
               <Card>
                 <Text as="p">
-                  No price updates saved yet. The next time you press Update Prices, it will
+                  No price updates saved yet. The next time you press Update prices, it will
                   appear here.
                 </Text>
               </Card>
