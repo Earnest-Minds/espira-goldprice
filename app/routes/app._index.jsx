@@ -15,9 +15,28 @@ import {
   Badge,
   ProgressBar,
   Spinner,
+  Select,
 } from "@shopify/polaris";
 import { TitleBar } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
+import { getGoldRates } from "../gold-price.server";
+
+// Cities the gold price API (metalapi.justbuypc.in) has rates for
+const GOLD_CITIES = [
+  "bangalore",
+  "chennai",
+  "coimbatore",
+  "delhi",
+  "erode",
+  "madurai",
+  "mumbai",
+  "tirupur",
+];
+const DEFAULT_GOLD_CITY = "mumbai";
+const GOLD_CITY_OPTIONS = GOLD_CITIES.map((c) => ({
+  label: c.charAt(0).toUpperCase() + c.slice(1),
+  value: c,
+}));
 
 // 0) RATE LIMITS
 // Shopify gives each app a budget of API "points" per store that refills a few
@@ -94,6 +113,17 @@ export const shouldRevalidate = ({ formMethod, defaultShouldRevalidate }) => {
 // 1) LOADER: Fetch up to 2000 active products using pagination
 export const loader = async ({ request }) => {
   const { admin } = await authenticate.admin(request);
+  const params = new URL(request.url).searchParams;
+
+  // Live gold rates for one city (the API key stays on the server)
+  if (params.get("action") === "goldPrice") {
+    const city = GOLD_CITIES.includes(params.get("city")) ? params.get("city") : DEFAULT_GOLD_CITY;
+    try {
+      return { goldRates: await getGoldRates(city) };
+    } catch (error) {
+      return { goldError: error.message || "Could not load the gold price" };
+    }
+  }
 
   if (
     request.method === "GET" &&
@@ -504,9 +534,12 @@ export default function Index() {
   const updateFetcher = useFetcher(); // sends price updates, one batch at a time
 
   // Gold price & loading/error states
-  const [goldPrice, setGoldPrice] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(null);
+  const goldFetcher = useFetcher(); // live gold rates, fetched on the server
+  // City for the gold rate; null until the saved choice is read in the browser
+  const [goldCity, setGoldCity] = useState(null);
+  const goldRates = goldFetcher.data?.goldRates || null;
+  const goldError = goldFetcher.data?.goldError || null;
+  const goldLoading = goldFetcher.state !== "idle";
 
   // Product data & loading states
   const [products, setProducts] = useState([]);
@@ -547,31 +580,23 @@ export default function Index() {
   const runRef = useRef(null);
   const isUpdating = Boolean(progress?.running);
 
-  // Fetch gold price
-  const fetchGoldPrice = async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const apiKey = "goldapi-1e9119mjsaor0s-io"; // Replace with your actual API key
-      const response = await fetch("https://www.goldapi.io/api/XAU/INR", {
-        headers: {
-          "x-access-token": apiKey,
-          "Content-Type": "application/json",
-        },
-      });
-      if (!response.ok) {
-        throw new Error("Failed to fetch gold price");
-      }
-      const data = await response.json();
-      // Adjust the 24K price by a factor if needed
-      setGoldPrice(data.price_gram_24k + 0.10 * data.price_gram_24k);
-    } catch (err) {
-      setError(err.message);
-      console.error("Error fetching gold price:", err);
-    } finally {
-      setLoading(false);
-    }
+  // Fetch live gold rates for a city (the server calls the gold price API)
+  const fetchGoldPrice = (city = goldCity || DEFAULT_GOLD_CITY) => {
+    goldFetcher.submit({ action: "goldPrice", city }, { method: "GET" });
   };
+
+  const handleGoldCityChange = (city) => {
+    setGoldCity(city);
+    window.localStorage.setItem("goldCity", city);
+  };
+
+  // Copy the live 24K rate into the "Gold Price 24k" box used for the update
+  const applyLiveGoldPrice = () => {
+    if (goldRates?.gold?.["24k"]) setPriceInput(String(goldRates.gold["24k"]));
+  };
+
+  const formatRupees = (value) =>
+    Number(value).toLocaleString("en-IN", { maximumFractionDigits: 2 });
 
   // Fetch products
   const fetchProducts = () => {
@@ -582,14 +607,20 @@ export default function Index() {
     }
   };
 
-  // On mount, fetch gold price and products
+  // On mount: load products and the gold city chosen last time
   useEffect(() => {
-    fetchGoldPrice();
+    const saved = window.localStorage.getItem("goldCity");
+    setGoldCity(GOLD_CITIES.includes(saved) ? saved : DEFAULT_GOLD_CITY);
     fetchProducts();
-    // Refresh gold price every 5 minutes
-    const interval = setInterval(fetchGoldPrice, 300000);
-    return () => clearInterval(interval);
   }, []);
+
+  // Gold rate for the chosen city, refreshed every 5 minutes
+  useEffect(() => {
+    if (!goldCity) return undefined;
+    fetchGoldPrice(goldCity);
+    const interval = setInterval(() => fetchGoldPrice(goldCity), 300000);
+    return () => clearInterval(interval);
+  }, [goldCity]);
 
   // Product list loaded
   useEffect(() => {
@@ -732,32 +763,59 @@ export default function Index() {
         <Layout.Section variant="oneHalf">
           <Card padding="1600">
             <BlockStack gap="400">
-              <Text variant="headingLg" alignment="center">
+              <Text as="h2" variant="headingLg" alignment="center">
                 Current Gold Price (24K)
               </Text>
-              {loading && <Text alignment="center">Loading gold price...</Text>}
-              {error && (
-                <Text alignment="center" color="critical">
-                  Error: {error}
+              <InlineStack align="center">
+                <Select
+                  label="City"
+                  labelInline
+                  options={GOLD_CITY_OPTIONS}
+                  value={goldCity || DEFAULT_GOLD_CITY}
+                  onChange={handleGoldCityChange}
+                  disabled={goldLoading}
+                />
+              </InlineStack>
+              {goldLoading && !goldRates && (
+                <InlineStack gap="200" align="center" blockAlign="center">
+                  <Spinner size="small" accessibilityLabel="Loading gold price" />
+                  <Text as="span">Loading gold price...</Text>
+                </InlineStack>
+              )}
+              {goldError && !goldLoading && (
+                <Text as="p" alignment="center" tone="critical">
+                  Error: {goldError}
                 </Text>
               )}
-              {goldPrice && !loading && !error && (
+              {goldRates && !goldError && (
                 <BlockStack gap="200">
-                  <Text variant="heading2xl" alignment="center">
-                    ₹
-                    {goldPrice.toLocaleString("en-IN", {
-                      maximumFractionDigits: 2,
-                      minimumFractionDigits: 2,
-                    })}
+                  <Text as="p" variant="heading2xl" alignment="center">
+                    ₹{formatRupees(goldRates.gold["24k"])}
                   </Text>
-                  <Text variant="bodySm" alignment="center">
-                    per gram
+                  <Text as="p" variant="bodySm" alignment="center">
+                    per gram · 22K ₹{formatRupees(goldRates.gold["22k"])} · 18K ₹
+                    {formatRupees(goldRates.gold["18k"])}
                   </Text>
+                  {goldRates.updatedAt && (
+                    <Text as="p" variant="bodySm" alignment="center" tone="subdued">
+                      Updated {goldRates.updatedAt}
+                    </Text>
+                  )}
                 </BlockStack>
               )}
               <InlineStack gap="300" align="center">
-                <Button onClick={fetchGoldPrice} loading={loading} disabled={loading}>
+                <Button
+                  onClick={() => fetchGoldPrice()}
+                  loading={goldLoading}
+                  disabled={goldLoading}
+                >
                   Refresh Price
+                </Button>
+                <Button
+                  onClick={applyLiveGoldPrice}
+                  disabled={!goldRates || Boolean(goldError) || isUpdating}
+                >
+                  Use this price
                 </Button>
               </InlineStack>
               <BlockStack gap="400" alignment="center">
@@ -793,7 +851,7 @@ export default function Index() {
               <InlineStack gap="300" align="center">
                 <Button
                   onClick={handleButtonClick}
-                  loading={loading || isUpdating}
+                  loading={isUpdating}
                   disabled={isUpdating || productsLoading}
                   variant="primary"
                 >
