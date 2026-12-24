@@ -168,6 +168,34 @@ const getNumericMetafieldValue = (metafields, key) => {
   return isNaN(parsedFloat) ? 0 : parsedFloat;
 };
 
+// A product title or variant title that names a metal or karat (jewellery)
+const METAL_PATTERN = /\b(gold|platinum|silver|(9|14|18|22|24)\s?(k|kt|karat)\b)/i;
+
+// A product without a yellow/rose/white gold variant is priced as a loose
+// diamond: price per carat (Diamond Prices list) × carats, no making charges.
+// Returns why it can't be, or null when it can.
+function looseDiamondProblem(product, selectedDiamonds, diamondPrices) {
+  // Jewellery in another metal must not get a diamonds-only price
+  const metalTitle = [product.title, ...product.variants.edges.map((e) => e.node.title)].find(
+    (title) => METAL_PATTERN.test(title || "")
+  );
+  if (metalTitle) {
+    return `No yellow/rose/white gold variant with a karat, and not priced as a loose diamond because "${metalTitle}" names a metal`;
+  }
+  if (selectedDiamonds.length === 0) {
+    return "No gold variant, and no diamond type set (custom.diamond_1)";
+  }
+  for (const diamond of selectedDiamonds) {
+    if (!(diamondPrices[diamond.type] > 0)) {
+      return `"${diamond.type}" has no price in the Diamond Prices list`;
+    }
+    if (!(diamond.weight > 0)) {
+      return `Carat weight (custom.diamond_weight_${diamond.slot}) is missing for "${diamond.type}"`;
+    }
+  }
+  return null;
+}
+
 /**
  * Helper to process an array in chunks, running each chunk in parallel,
  * but waiting for one chunk to finish before starting the next.
@@ -252,9 +280,9 @@ export const action = async ({ request }) => {
       const diamondWeight_3 = getNumericMetafieldValue(metafields, "diamond_weight_3");
 
       const selectedDiamonds = [
-        { type: diamondType_1, weight: diamondWeight_1 },
-        { type: diamondType_2, weight: diamondWeight_2 },
-        { type: diamondType_3, weight: diamondWeight_3 },
+        { slot: 1, type: diamondType_1, weight: diamondWeight_1 },
+        { slot: 2, type: diamondType_2, weight: diamondWeight_2 },
+        { slot: 3, type: diamondType_3, weight: diamondWeight_3 },
       ].filter((item) => item.type);
 
       // Compute total diamond price
@@ -331,14 +359,18 @@ export const action = async ({ request }) => {
           };
         });
 
+      // Loose diamond: every variant gets the diamond price alone
       if (variants.length === 0) {
-        debugLogs.push(`No recognized variants for product "${product.title}".`);
-        return {
-          id: product.id,
-          title: product.title,
-          status: "skipped",
-          error: "No yellow/rose/white gold variant with a karat in its name",
-        };
+        const problem = looseDiamondProblem(product, selectedDiamonds, diamondPrices);
+        if (problem) {
+          debugLogs.push(`Skipped "${product.title}": ${problem}`);
+          return { id: product.id, title: product.title, status: "skipped", error: problem };
+        }
+        const diamondOnlyPrice = totalDiamondPrice.toFixed(2);
+        debugLogs.push(`Loose diamond "${product.title}": ${diamondOnlyPrice}`);
+        product.variants.edges.forEach((edge) => {
+          variants.push({ id: edge.node.id, price: diamondOnlyPrice, compareAtPrice: diamondOnlyPrice });
+        });
       }
 
       // Update product variants
@@ -622,7 +654,7 @@ export default function Index() {
     // All batches done: show the summary and reload products to show new prices
     runRef.current = null;
     const { updated, skipped, failed } = run.counts;
-    const skippedText = skipped ? `, ${skipped} skipped (no gold variants)` : "";
+    const skippedText = skipped ? `, ${skipped} skipped (the reason is shown on each product)` : "";
     if (failed > 0) {
       const names = run.failedTitles.slice(0, 10).join(", ");
       const more = run.failedTitles.length > 10 ? ` and ${run.failedTitles.length - 10} more` : "";
