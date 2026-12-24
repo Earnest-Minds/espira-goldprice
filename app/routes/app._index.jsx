@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useFetcher } from "@remix-run/react";
 import {
   Page,
@@ -12,9 +12,84 @@ import {
   ResourceItem,
   TextField,
   Banner,
+  Badge,
+  ProgressBar,
+  Spinner,
 } from "@shopify/polaris";
 import { TitleBar } from "@shopify/app-bridge-react";
 import { authenticate } from "../shopify.server";
+
+// 0) RATE LIMITS
+// Shopify gives each app a budget of API "points" per store that refills a few
+// points every second. When the budget runs out, Shopify answers "Throttled".
+// shopifyGraphql() pauses when the budget runs low and retries throttled calls,
+// so a full-catalog price update finishes instead of stopping halfway.
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Points to keep free: enough for one chunk of parallel product updates.
+const MIN_POINTS_AVAILABLE = 200;
+const MAX_ATTEMPTS = 8;
+
+function getThrottleInfo(source) {
+  const cost = source?.extensions?.cost;
+  if (!cost?.throttleStatus) return null;
+  return { ...cost.throttleStatus, requested: cost.requestedQueryCost || 0 };
+}
+
+// Matches Shopify's "Throttled" GraphQL error and the library's HTTP 429
+// error ("Shopify is throttling requests").
+function isThrottledError(error) {
+  const graphQLErrors = error?.body?.errors?.graphQLErrors || [];
+  return (
+    graphQLErrors.some((e) => e?.extensions?.code === "THROTTLED") ||
+    /throttl/i.test(error?.message || "")
+  );
+}
+
+// How long to wait until `points` are available again.
+function msUntilAvailable(throttle, points) {
+  const target = Math.min(points, throttle.maximumAvailable || points);
+  const missing = target - throttle.currentlyAvailable;
+  if (missing <= 0 || !throttle.restoreRate) return 0;
+  return Math.ceil((missing / throttle.restoreRate) * 1000);
+}
+
+// Runs a GraphQL query/mutation and returns the parsed JSON body.
+async function shopifyGraphql(admin, query, options) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await admin.graphql(query, options);
+      const json = await response.json();
+
+      // Slow down before the budget runs out, not after.
+      const throttle = getThrottleInfo(json);
+      if (throttle) {
+        const reserve = Math.max(MIN_POINTS_AVAILABLE, throttle.requested);
+        await sleep(msUntilAvailable(throttle, reserve));
+      }
+      return json;
+    } catch (error) {
+      if (!isThrottledError(error) || attempt >= MAX_ATTEMPTS) throw error;
+
+      // Wait until this call can afford its cost; if Shopify didn't say,
+      // back off 1s, 2s, 4s, ... (max 30s).
+      const throttle = getThrottleInfo(error.body);
+      const waitMs = throttle
+        ? msUntilAvailable(throttle, throttle.requested || MIN_POINTS_AVAILABLE) + 500
+        : 1000 * 2 ** (attempt - 1);
+      await sleep(Math.min(Math.max(waitMs, 1000), 30000));
+    }
+  }
+}
+
+// The page sends price updates in many small batches (POST). By default Remix
+// re-runs this route's loaders after every POST, which would re-download the
+// whole product list after each batch and use up the API budget. The page
+// reloads the list itself once all batches are done.
+export const shouldRevalidate = ({ formMethod, defaultShouldRevalidate }) => {
+  if (formMethod?.toUpperCase() === "POST") return false;
+  return defaultShouldRevalidate;
+};
 
 // 1) LOADER: Fetch up to 2000 active products using pagination
 export const loader = async ({ request }) => {
@@ -29,7 +104,8 @@ export const loader = async ({ request }) => {
     const maxProducts = 2000;
 
     do {
-      const response = await admin.graphql(
+      const responseJson = await shopifyGraphql(
+        admin,
         `#graphql
           query ($cursor: String) {
             products(first: 250, after: $cursor, query: "status:ACTIVE") {
@@ -82,7 +158,6 @@ export const loader = async ({ request }) => {
         }
       );
 
-      const responseJson = await response.json();
       const { edges, pageInfo } = responseJson.data.products;
       products = products.concat(edges.map((edge) => edge.node));
       cursor = pageInfo.hasNextPage ? pageInfo.endCursor : null;
@@ -131,8 +206,10 @@ const getNumericMetafieldValue = (metafields, key) => {
  * @param {Array} array The items to process
  * @param {number} chunkSize How many items to process in parallel
  * @param {Function} callback An async function that takes an item and returns a promise
+ * @param {Function} onError Called with (item, error) when one item fails; its return
+ *   value is used as that item's result and the rest keep going
  */
-async function processInChunks(array, chunkSize, callback) {
+async function processInChunks(array, chunkSize, callback, onError) {
   let results = [];
 
   for (let i = 0; i < array.length; i += chunkSize) {
@@ -140,7 +217,9 @@ async function processInChunks(array, chunkSize, callback) {
 
     // Process this chunk in parallel
     const chunkResults = await Promise.all(
-      chunk.map((item) => callback(item))
+      chunk.map((item) =>
+        callback(item).catch((error) => onError(item, error))
+      )
     );
 
     // Collect results
@@ -188,7 +267,8 @@ export const action = async ({ request }) => {
     // Process products in chunks of 5 (you can adjust chunkSize to reduce/increase concurrency)
     const chunkSize = 5;
 
-    const results = await processInChunks(productData, chunkSize, async (product) => {
+    // One entry per product: { id, title, status: "updated" | "skipped" | "failed", error? }
+    const statuses = await processInChunks(productData, chunkSize, async (product) => {
       const metafields = product.metafields.edges;
 
       // Retrieve diamond types and weights from product metafields
@@ -285,11 +365,17 @@ export const action = async ({ request }) => {
 
       if (variants.length === 0) {
         debugLogs.push(`No recognized variants for product "${product.title}".`);
-        return null;
+        return {
+          id: product.id,
+          title: product.title,
+          status: "skipped",
+          error: "No yellow/rose/white gold variant with a karat in its name",
+        };
       }
 
       // Update product variants
-      const response = await admin.graphql(
+      const result = await shopifyGraphql(
+        admin,
         `#graphql
           mutation productVariantsBulkUpdate($productId: ID!, $variants: [ProductVariantsBulkInput!]!) {
             productVariantsBulkUpdate(productId: $productId, variants: $variants) {
@@ -317,7 +403,8 @@ export const action = async ({ request }) => {
       );
 
       // Update the product metafield "custom.diamond_price"
-      const metafieldResponse = await admin.graphql(
+      const metafieldResult = await shopifyGraphql(
+        admin,
         `#graphql
           mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
             metafieldsSet(metafields: $metafields) {
@@ -347,7 +434,6 @@ export const action = async ({ request }) => {
           },
         }
       );
-      const metafieldResult = await metafieldResponse.json();
       if (
         metafieldResult.data.metafieldsSet.userErrors &&
         metafieldResult.data.metafieldsSet.userErrors.length > 0
@@ -359,23 +445,32 @@ export const action = async ({ request }) => {
         );
       }
 
-      return response.json();
+      // Shopify can refuse a price (userErrors): then this product was not updated
+      const userErrors = result?.data?.productVariantsBulkUpdate?.userErrors || [];
+      if (userErrors.length > 0) {
+        return {
+          id: product.id,
+          title: product.title,
+          status: "failed",
+          error: userErrors.map((e) => e.message).join(", "),
+        };
+      }
+      return { id: product.id, title: product.title, status: "updated" };
+    }, (product, error) => {
+      // Even after retries this product failed: note it and carry on with the rest
+      debugLogs.push(`Failed to update "${product.title}": ${error.message}`);
+      return { id: product.id, title: product.title, status: "failed", error: error.message };
     });
 
-    // Collect userErrors from all chunk updates
-    const errors = results
-      .flatMap((result) => (result ? result.data.productVariantsBulkUpdate.userErrors : []))
-      .filter((error) => error);
+    const failedCount = statuses.filter((s) => s.status === "failed").length;
+    const updatedCount = statuses.filter((s) => s.status === "updated").length;
 
-    if (errors.length > 0) {
-      return {
-        success: false,
-        message: `Error updating prices: ${errors.map((e) => e.message).join(", ")}`,
-        debugLogs,
-      };
-    }
-
-    return { success: true, message: "Product prices updated successfully", debugLogs };
+    return {
+      success: failedCount === 0,
+      message: `Updated ${updatedCount} product(s), ${failedCount} failed`,
+      statuses,
+      debugLogs,
+    };
   } catch (error) {
     const errorMsg = `Update error: ${error.message}`;
     debugLogs.push(errorMsg);
@@ -383,9 +478,30 @@ export const action = async ({ request }) => {
   }
 };
 
+// 3b) PROGRESS HELPERS (used by the page)
+// How many products the page sends to the server per request. Small batches
+// give a live progress bar and keep each request short.
+const UPDATE_BATCH_SIZE = 10;
+
+// Turns one batch response into per-product statuses. If the server answered
+// without statuses (e.g. invalid price, unexpected error), every product in the
+// batch counts as not updated.
+function statusesFromBatch(data, batch) {
+  if (Array.isArray(data?.statuses)) return data.statuses;
+  const reason = data?.message || "No answer from the server";
+  return batch.map((p) => ({ id: p.id, title: p.title, status: "failed", error: reason }));
+}
+
+const STATUS_BADGE = {
+  updated: { tone: "success", label: "Price updated" },
+  skipped: { tone: undefined, label: "Skipped" },
+  failed: { tone: "critical", label: "Not updated" },
+};
+
 // 4) REACT COMPONENT: Show Banner on success/error instead of using alert()
 export default function Index() {
-  const fetcher = useFetcher();
+  const fetcher = useFetcher(); // loads the product list
+  const updateFetcher = useFetcher(); // sends price updates, one batch at a time
 
   // Gold price & loading/error states
   const [goldPrice, setGoldPrice] = useState(null);
@@ -394,7 +510,7 @@ export default function Index() {
 
   // Product data & loading states
   const [products, setProducts] = useState([]);
-  const [productsLoading, setProductsLoading] = useState(false);
+  const productsLoading = fetcher.state !== "idle";
 
   // Input fields
   const [priceInput, setPriceInput] = useState("10500");
@@ -418,6 +534,14 @@ export default function Index() {
   // NEW: Banner message & status
   const [bannerMessage, setBannerMessage] = useState("");
   const [bannerStatus, setBannerStatus] = useState("info"); // "success", "critical", etc.
+
+  // Price update progress: { total, done, updated, skipped, failed, running }
+  const [progress, setProgress] = useState(null);
+  // Result per product id: { status, error }, shown as a badge in the product list
+  const [productStatus, setProductStatus] = useState({});
+  // The update in progress: batches to send, settings, totals so far
+  const runRef = useRef(null);
+  const isUpdating = Boolean(progress?.running);
 
   // Fetch gold price
   const fetchGoldPrice = async () => {
@@ -447,13 +571,10 @@ export default function Index() {
 
   // Fetch products
   const fetchProducts = () => {
-    setProductsLoading(true);
     try {
       fetcher.submit({ action: "getProducts" }, { method: "GET" });
     } catch (err) {
       console.error("Error fetching products:", err);
-    } finally {
-      setProductsLoading(false);
     }
   };
 
@@ -466,25 +587,74 @@ export default function Index() {
     return () => clearInterval(interval);
   }, []);
 
-  // Listen for fetcher data changes
+  // Product list loaded
   useEffect(() => {
     if (fetcher.data?.products) {
-      // Loader data from GET
       setProducts(fetcher.data.products);
-    } else if (fetcher.data?.message) {
-      // Action response from POST
-      setBannerMessage(fetcher.data.message);
-      setBannerStatus(fetcher.data.success ? "success" : "critical");
-
-      if (fetcher.data.debugLogs) {
-        setDebugLogs(fetcher.data.debugLogs);
-      }
-      if (fetcher.data.success) {
-        // If update succeeded, re-fetch products to show new prices
-        fetchProducts();
-      }
     }
   }, [fetcher.data]);
+
+  // Send the next batch of products to the server
+  const submitNextBatch = () => {
+    const run = runRef.current;
+    const batch = run.batches[run.next];
+    run.next += 1;
+    updateFetcher.submit(
+      { ...run.settings, productData: JSON.stringify(batch) },
+      { method: "POST" }
+    );
+  };
+
+  // Each time a batch comes back: record the results, then send the next one
+  useEffect(() => {
+    const run = runRef.current;
+    if (!run || updateFetcher.state !== "idle") return;
+    if (!updateFetcher.data || updateFetcher.data === run.lastHandled) return;
+    run.lastHandled = updateFetcher.data;
+
+    const batch = run.batches[run.next - 1];
+    const statuses = statusesFromBatch(updateFetcher.data, batch);
+    if (updateFetcher.data.debugLogs) {
+      setDebugLogs((prev) => prev.concat(updateFetcher.data.debugLogs));
+    }
+    setProductStatus((prev) => {
+      const next = { ...prev };
+      statuses.forEach((s) => {
+        next[s.id] = { status: s.status, error: s.error };
+      });
+      return next;
+    });
+    statuses.forEach((s) => {
+      run.counts[s.status] = (run.counts[s.status] || 0) + 1;
+      if (s.status === "failed") run.failedTitles.push(s.title);
+    });
+    run.done += batch.length;
+
+    const finished = run.next >= run.batches.length;
+    setProgress({ total: run.total, done: run.done, ...run.counts, running: !finished });
+    if (!finished) {
+      submitNextBatch();
+      return;
+    }
+
+    // All batches done: show the summary and reload products to show new prices
+    runRef.current = null;
+    const { updated, skipped, failed } = run.counts;
+    const skippedText = skipped ? `, ${skipped} skipped (no gold variants)` : "";
+    if (failed > 0) {
+      const names = run.failedTitles.slice(0, 10).join(", ");
+      const more = run.failedTitles.length > 10 ? ` and ${run.failedTitles.length - 10} more` : "";
+      setBannerStatus("critical");
+      setBannerMessage(
+        `${updated} product(s) updated, ${failed} NOT updated${skippedText}. Not updated: ${names}${more}. ` +
+          `Press Update Prices again to retry.`
+      );
+    } else {
+      setBannerStatus("success");
+      setBannerMessage(`Prices updated for ${updated} product(s)${skippedText}.`);
+    }
+    fetchProducts();
+  }, [updateFetcher.state, updateFetcher.data]);
 
   // Handlers for input changes
   const handlePriceChange = (value) => setPriceInput(value);
@@ -497,30 +667,42 @@ export default function Index() {
   };
 
   // Button to start update
-  const handleButtonClick = async () => {
+  const handleButtonClick = () => {
     if (!priceInput || isNaN(priceInput) || parseFloat(priceInput) <= 0) {
       setBannerMessage("Please enter a valid gold price");
       setBannerStatus("critical");
       return;
     }
-    setLoading(true);
-    try {
-      fetcher.submit(
-        {
-          price: priceInput,
-          makingCharges: makingChargesInput,
-          diamondPrices: JSON.stringify(diamondPrices),
-          productData: JSON.stringify(products),
-        },
-        { method: "POST" }
-      );
-    } catch (err) {
-      setBannerMessage("Error updating prices");
+    if (products.length === 0) {
+      setBannerMessage("No products loaded yet. Wait for the product list to appear, then try again.");
       setBannerStatus("critical");
-      console.error(err);
-    } finally {
-      setLoading(false);
+      return;
     }
+
+    const batches = [];
+    for (let i = 0; i < products.length; i += UPDATE_BATCH_SIZE) {
+      batches.push(products.slice(i, i + UPDATE_BATCH_SIZE));
+    }
+    runRef.current = {
+      batches,
+      next: 0,
+      done: 0,
+      total: products.length,
+      counts: { updated: 0, skipped: 0, failed: 0 },
+      failedTitles: [],
+      settings: {
+        price: priceInput,
+        makingCharges: makingChargesInput,
+        diamondPrices: JSON.stringify(diamondPrices),
+      },
+      // Ignore any reply left over from an earlier run
+      lastHandled: updateFetcher.data,
+    };
+    setBannerMessage("");
+    setDebugLogs([]);
+    setProductStatus({});
+    setProgress({ total: products.length, done: 0, updated: 0, skipped: 0, failed: 0, running: true });
+    submitNextBatch();
   };
 
   return (
@@ -534,7 +716,7 @@ export default function Index() {
             <Card sectioned>
               <Banner
                 title={bannerStatus === "success" ? "Success" : "Error"}
-                status={bannerStatus}
+                tone={bannerStatus}
               >
                 <p>{bannerMessage}</p>
               </Banner>
@@ -605,10 +787,48 @@ export default function Index() {
                 ))}
               </BlockStack>
               <InlineStack gap="300" align="center">
-                <Button onClick={handleButtonClick} loading={loading} variant="primary">
+                <Button
+                  onClick={handleButtonClick}
+                  loading={loading || isUpdating}
+                  disabled={isUpdating || productsLoading}
+                  variant="primary"
+                >
                   Update Prices
                 </Button>
               </InlineStack>
+
+              {/* Price update progress */}
+              {progress && (
+                <BlockStack gap="200">
+                  <InlineStack gap="200" blockAlign="center">
+                    {progress.running && (
+                      <Spinner size="small" accessibilityLabel="Updating prices" />
+                    )}
+                    <Text as="p" variant="bodyMd" fontWeight="semibold">
+                      {progress.running
+                        ? `Updating prices… ${progress.done} of ${progress.total} products checked`
+                        : `Finished: ${progress.done} of ${progress.total} products checked`}
+                    </Text>
+                  </InlineStack>
+                  <ProgressBar
+                    progress={progress.total ? Math.round((progress.done / progress.total) * 100) : 0}
+                    tone={progress.failed > 0 ? "critical" : progress.running ? "highlight" : "success"}
+                    size="small"
+                  />
+                  <InlineStack gap="200">
+                    <Badge tone="success">{`${progress.updated} updated`}</Badge>
+                    {progress.skipped > 0 && <Badge>{`${progress.skipped} skipped`}</Badge>}
+                    {progress.failed > 0 && (
+                      <Badge tone="critical">{`${progress.failed} not updated`}</Badge>
+                    )}
+                  </InlineStack>
+                  {progress.running && (
+                    <Text as="p" tone="subdued">
+                      Keep this page open until it finishes.
+                    </Text>
+                  )}
+                </BlockStack>
+              )}
             </BlockStack>
           </Card>
         </Layout.Section>
@@ -619,53 +839,72 @@ export default function Index() {
             <BlockStack gap="4">
               <Text variant="headingLg">Available Products</Text>
               {productsLoading ? (
-                <Text alignment="center">Loading products...</Text>
+                <InlineStack gap="200" align="center" blockAlign="center">
+                  <Spinner size="small" accessibilityLabel="Loading products" />
+                  <Text as="span">Loading products...</Text>
+                </InlineStack>
               ) : (
                 <ResourceList
                   items={products}
-                  renderItem={(product) => (
-                    <ResourceItem
-                      id={product.id}
-                      accessibilityLabel={`View details for ${product.title}`}
-                    >
-                      <BlockStack gap="200">
-                        <Text variant="h6" fontWeight="bold">
-                          {product.title}
-                        </Text>
-                        {product.metafields.edges
-                          .filter((mEdge) => mEdge.node.namespace === "custom")
-                          .map((mEdge, index) => (
-                            <Text key={index} variant="bodySm" color="subdued">
-                              {mEdge.node.key}: {mEdge.node.value}
+                  renderItem={(product) => {
+                    const result = productStatus[product.id];
+                    const badge = result && STATUS_BADGE[result.status];
+                    return (
+                      <ResourceItem
+                        id={product.id}
+                        accessibilityLabel={`View details for ${product.title}`}
+                      >
+                        <BlockStack gap="200">
+                          <InlineStack gap="200" blockAlign="center">
+                            <Text as="h3" variant="headingSm" fontWeight="bold">
+                              {product.title}
                             </Text>
+                            {badge && <Badge tone={badge.tone}>{badge.label}</Badge>}
+                          </InlineStack>
+                          {result?.error && result.status !== "updated" && (
+                            <Text
+                              as="p"
+                              variant="bodySm"
+                              tone={result.status === "failed" ? "critical" : "subdued"}
+                            >
+                              {result.error}
+                            </Text>
+                          )}
+                          {product.metafields.edges
+                            .filter((mEdge) => mEdge.node.namespace === "custom")
+                            .map((mEdge, index) => (
+                              <Text key={index} variant="bodySm" color="subdued">
+                                {mEdge.node.key}: {mEdge.node.value}
+                              </Text>
+                            ))}
+                          {product.variants.edges.map((edge, idx) => (
+                            <BlockStack key={idx} gap="1">
+                              <Text variant="bodyMd" fontWeight="bold">
+                                Variant: {edge.node.title || "No Title"}
+                              </Text>
+                              <Text variant="bodySm">
+                                Price: ₹{edge.node.price || "N/A"}
+                              </Text>
+                              <Text variant="bodySm">
+                                Compare At Price: ₹{edge.node.compareAtPrice || "N/A"}
+                              </Text>
+                              <Text variant="bodySm">
+                                Weight:{" "}
+                                {getMetafieldValue(edge.node.metafields.edges, "weight")
+                                  ? `${getMetafieldValue(edge.node.metafields.edges, "weight")} g`
+                                  : "N/A"}
+                              </Text>
+                              <Text variant="bodySm">
+                                Wastage%:{" "}
+                                {getMetafieldValue(edge.node.metafields.edges, "wastage_percentage") ||
+                                  "N/A"}
+                              </Text>
+                            </BlockStack>
                           ))}
-                        {product.variants.edges.map((edge, idx) => (
-                          <BlockStack key={idx} gap="1">
-                            <Text variant="bodyMd" fontWeight="bold">
-                              Variant: {edge.node.title || "No Title"}
-                            </Text>
-                            <Text variant="bodySm">
-                              Price: ₹{edge.node.price || "N/A"}
-                            </Text>
-                            <Text variant="bodySm">
-                              Compare At Price: ₹{edge.node.compareAtPrice || "N/A"}
-                            </Text>
-                            <Text variant="bodySm">
-                              Weight:{" "}
-                              {getMetafieldValue(edge.node.metafields.edges, "weight")
-                                ? `${getMetafieldValue(edge.node.metafields.edges, "weight")} g`
-                                : "N/A"}
-                            </Text>
-                            <Text variant="bodySm">
-                              Wastage%:{" "}
-                              {getMetafieldValue(edge.node.metafields.edges, "wastage_percentage") ||
-                                "N/A"}
-                            </Text>
-                          </BlockStack>
-                        ))}
-                      </BlockStack>
-                    </ResourceItem>
-                  )}
+                        </BlockStack>
+                      </ResourceItem>
+                    );
+                  }}
                 />
               )}
             </BlockStack>
