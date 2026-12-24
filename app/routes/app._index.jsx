@@ -526,6 +526,10 @@ export default function Index() {
     "Fancy Solitaire 0.5ct+": 30000,
     "Small Diamonds": 20000,
     "Gemstones": 15000,
+    // Names must match the choices of the product metafields custom.diamond_1/2/3 exactly
+    "Emerald": 15000,
+    "Ruby": 15000,
+    "Sapphire": 15000,
   });
 
   // Debug logs
